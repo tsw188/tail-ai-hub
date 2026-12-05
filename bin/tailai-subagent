@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+python=${HUB_PYTHON:-${HUB_PYTHON_BIN:-}}
+if [[ -z "$python" ]]; then
+    if [[ -n ${VIRTUAL_ENV:-} && -x "$VIRTUAL_ENV/bin/python" ]]; then
+        python=$VIRTUAL_ENV/bin/python
+    elif [[ -x "$project_root/.venv/bin/python" ]]; then
+        python=$project_root/.venv/bin/python
+    else
+        python=python3
+    fi
+fi
+export PYTHONPATH="$project_root${PYTHONPATH:+:$PYTHONPATH}"
+exec "$python" -m modules.subagent_harness "$@"

@@ -1,0 +1,36 @@
+# 本机配置与凭据
+.env
+.env.*
+!.env.example
+/.codex/
+/.claude/
+/.pi/
+/.factory/
+
+# 应用状态与生成文件
+/data/
+/home/
+/logs/
+/workspaces/
+/backups/
+/static/downloads/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+*.gz
+*.apk
+
+# 开发环境和缓存
+/.tmp/
+/.venv/
+/venv/
+/.pytest_cache/
+__pycache__/
+*.py[cod]
+/.coverage
+/htmlcov/
+/node_modules/
+.DS_Store

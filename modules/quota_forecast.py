@@ -1,0 +1,542 @@
+"""5h、周与月限额容量预测：结合本机 Token/费用消耗与官方配额百分比推算 100% 上限。"""
+from __future__ import annotations
+
+import datetime
+import math
+import re
+import time
+from typing import Any
+
+from . import engine_accounts as ea
+
+SAMPLE_SETTING_KEY = "quota_forecast_samples_v1"
+WINDOW_DURATIONS = {
+    "5h": 5 * 3600,
+    "weekly": 7 * 86400,
+    "monthly": 30 * 86400,
+}
+WINDOW_ORDER = {"5h": 0, "weekly": 1, "monthly": 2}
+FIVE_HOUR_RE = re.compile(r"(?:^|\b)5\s*(?:h|hr|hrs|hour|hours|小时)\b|5\s*小时|five_hour", re.I)
+WEEKLY_RE = re.compile(r"\b(?:weekly|week|7\s*d)\b|7\s*天|周限额|周额度|周", re.I)
+MONTHLY_RE = re.compile(r"月度|月配额|月额度|monthly|month", re.I)
+MIN_DELTA_PCT = 0.5
+# 样本覆盖度门槛：本机记录跨度占窗口时长低于该比例时，外推上限不可信，不给出估算。
+MIN_SAMPLE_COVERAGE = 0.25
+RESET_BUCKET_SEC = 600.0
+MAX_POINTS_PER_KEY = 24
+MAX_SAMPLE_KEYS = 64
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        num = float(val)
+        return num if math.isfinite(num) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_reset_ts(win: dict[str, Any]) -> float | None:
+    for key in ("reset_at", "reset_at_iso"):
+        raw = win.get(key)
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, (int, float)) and math.isfinite(raw):
+            val = float(raw)
+            if val > 1e11:
+                return val / 1000.0
+            if val > 1e9:
+                return val
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        if text.isdigit():
+            val = float(text)
+            if val > 1e11:
+                return val / 1000.0
+            if val > 1e9:
+                return val
+            continue
+        try:
+            iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+            dt = datetime.datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def classify_window(win: dict[str, Any]) -> str:
+    """识别配额窗口类型，支持 5h、weekly 与 monthly。"""
+    if not isinstance(win, dict):
+        return ""
+    explicit = str(win.get("window") or "").strip().lower()
+    if explicit in WINDOW_DURATIONS:
+        return explicit
+    label = str(win.get("label") or "").strip()
+    if not label:
+        return ""
+    if MONTHLY_RE.search(label):
+        return "monthly"
+    if FIVE_HOUR_RE.search(label):
+        return "5h"
+    if WEEKLY_RE.search(label):
+        return "weekly"
+    return ""
+
+
+def _window_title(kind: str) -> str:
+    """窗口类型对应的展示名。"""
+    return {"5h": "5 小时", "weekly": "周限额", "monthly": "月限额"}.get(kind, "周限额")
+
+
+def _window_span_text(kind: str) -> str:
+    """未对齐窗口时用于说明的近似跨度。"""
+    return {"5h": "5 小时", "weekly": "7 天", "monthly": "30 天"}.get(kind, "7 天")
+
+
+def _model_group_for_window(engine: str, label: str) -> tuple[str, str]:
+    """根据窗口标签提取模型组过滤标识与展示组名。"""
+    low = (label or "").lower()
+    clean_group = re.sub(
+        r"(?:\s*[·•\-]\s*|\s+)(?:5h|5\s*小时(?:窗口)?|weekly|7\s*天周限额|周限额|周额度"
+        r"|monthly|月度限额|月限额|月配额|月额度)$",
+        "",
+        str(label or "").strip(),
+        flags=re.I,
+    ).strip()
+    if engine == "agy":
+        if "gemini" in low:
+            return "gemini", clean_group or "Gemini Models"
+        if "claude" in low or "gpt" in low:
+            return "claude_gpt", clean_group or "Claude / GPT"
+    if engine == "claude" and "opus" in low:
+        return "opus", "Opus"
+    if clean_group and clean_group not in (
+        "5 小时", "5 小时窗口", "7 天周限额", "周限额", "周额度", "月度限额", "月限额", "月配额", "月额度",
+    ):
+        return "", clean_group
+    return "", ""
+
+
+def _observed_timestamp(quota: dict[str, Any], now_ts: float) -> float:
+    """AGY 使用实际查询快照时间戳，其余实时配额使用当前时刻。"""
+    if quota.get("engine") == "agy":
+        upd = _safe_float(quota.get("updated_at"))
+        if upd is not None and 1e9 < upd <= now_ts + 60:
+            return upd
+    return now_ts
+
+
+def _active_account_info(db: Any, engine: str, quota: dict[str, Any]) -> tuple[str, str]:
+    # 优先读取配额卡片显式携带的 account_id 或当前 bound 上下文账号，支持多账号独立采样隔离
+    acct_id = str(quota.get("account_id") or "").strip()
+    acct_label = str(quota.get("account") or quota.get("account_label") or "").strip()
+    if db is not None and hasattr(db, "get_setting"):
+        try:
+            if not acct_id:
+                acct_id = str(ea.active(db, engine) or ea.DEFAULT)
+            if not acct_label:
+                group = ea.accounts(db, engine)
+                for item in group.get("items") or []:
+                    if item.get("id") == acct_id:
+                        acct_label = str(item.get("name") or "")
+                        break
+        except Exception:
+            pass
+    return (acct_id or ea.DEFAULT), acct_label
+
+
+def _update_sample_store(
+    samples: dict[str, list[dict[str, Any]]],
+    sample_key: str,
+    *,
+    observed_at: float,
+    used_pct: float,
+    reset_bucket: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    """维护同重置周期内的配额采样历史，仅在百分比变化或超时后追加新点。"""
+    existing = samples.get(sample_key)
+    pts = [p for p in (existing if isinstance(existing, list) else []) if isinstance(p, dict)]
+    same_cycle = [p for p in pts if int(p.get("reset_bucket") or 0) == reset_bucket]
+    changed = len(same_cycle) != len(pts)
+    new_pt = {"ts": round(observed_at, 1), "pct": round(used_pct, 2), "reset_bucket": reset_bucket}
+    if not same_cycle:
+        same_cycle = [new_pt]
+        changed = True
+    else:
+        last = same_cycle[-1]
+        last_ts = float(last.get("ts") or 0.0)
+        last_pct = float(last.get("pct") or 0.0)
+        if observed_at > last_ts:
+            if abs(used_pct - last_pct) >= 0.05 or (observed_at - last_ts) >= 300.0:
+                same_cycle.append(new_pt)
+                changed = True
+        elif abs(observed_at - last_ts) < 1.0 and abs(used_pct - last_pct) >= 0.05:
+            same_cycle[-1] = new_pt
+            changed = True
+    if len(same_cycle) > MAX_POINTS_PER_KEY:
+        same_cycle = same_cycle[-MAX_POINTS_PER_KEY:]
+        changed = True
+    samples[sample_key] = same_cycle
+    if len(samples) > MAX_SAMPLE_KEYS:
+        # 淘汰最久未更新的窗口采样键，控制 settings 体积。
+        oldest = sorted(
+            samples.keys(),
+            key=lambda k: float((samples[k][-1] if samples[k] else {}).get("ts") or 0.0),
+        )[: len(samples) - MAX_SAMPLE_KEYS]
+        for old_key in oldest:
+            samples.pop(old_key, None)
+        changed = True
+    return same_cycle, changed
+
+
+def _pick_delta_anchor(
+    points: list[dict[str, Any]],
+    *,
+    observed_at: float,
+    used_pct: float,
+    earliest_usage_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """在同周期采样中挑选跨度最大的上升锚点，排除跨端历史基数干扰。
+
+    锚点必须晚于本窗口内最早一条本机消耗记录，否则整段历史消耗会被当成
+    「锚点之后的增量」，把上限按倍数放大。
+    """
+    for pt in points:
+        ts = _safe_float(pt.get("ts"))
+        pct = _safe_float(pt.get("pct"))
+        if ts is None or pct is None:
+            continue
+        if ts < observed_at - 1.0 and (used_pct - pct) >= MIN_DELTA_PCT:
+            if earliest_usage_ts is not None and ts <= earliest_usage_ts:
+                continue
+            return {"ts": ts, "pct": pct}
+    return None
+
+
+def _sample_coverage(usage: dict[str, Any], window_start: float, observed_at: float) -> float:
+    """本机记录实际跨度占窗口时长的比例，用于判断外推是否可信。"""
+    first_ts = _safe_float(usage.get("first_ts"))
+    last_ts = _safe_float(usage.get("last_ts"))
+    if first_ts is None or last_ts is None:
+        return 0.0
+    span = max(0.0, min(last_ts, observed_at) - max(first_ts, window_start))
+    total = max(1.0, observed_at - window_start)
+    return min(1.0, span / total)
+
+
+def _build_window_forecast(
+    db: Any,
+    quota: dict[str, Any],
+    win: dict[str, Any],
+    *,
+    kind: str,
+    acct_id: str,
+    acct_label: str,
+    now_ts: float,
+    samples: dict[str, list[dict[str, Any]]],
+) -> tuple[dict[str, Any], bool]:
+    engine = str(quota.get("engine") or "")
+    raw_label = str(win.get("label") or _window_title(kind))
+    model_group, group_label = _model_group_for_window(engine, raw_label)
+    used_pct_raw = _safe_float(win.get("used_pct"))
+    used_pct = min(100.0, max(0.0, round(used_pct_raw or 0.0, 2)))
+    remaining_pct = round(max(0.0, 100.0 - used_pct), 2)
+
+    observed_at = _observed_timestamp(quota, now_ts)
+    duration = WINDOW_DURATIONS[kind]
+    reset_ts = _parse_reset_ts(win)
+    if reset_ts is not None and reset_ts > observed_at and (reset_ts - observed_at) <= duration + 3600:
+        window_start = reset_ts - duration
+        window_aligned = True
+        reset_bucket = int(round(reset_ts / RESET_BUCKET_SEC) * RESET_BUCKET_SEC)
+    else:
+        window_start = observed_at - duration
+        window_aligned = False
+        reset_bucket = 0
+
+    window_usage = db.query_window_usage(engine, window_start, observed_at, model_group=model_group)
+    coverage = _sample_coverage(window_usage, window_start, observed_at)
+    earliest_usage_ts = _safe_float(window_usage.get("first_ts"))
+
+    dirty = False
+    delta_anchor = None
+    if reset_bucket > 0:
+        sample_key = f"{engine}:{acct_id}:{model_group or 'all'}:{kind}"
+        cycle_pts, dirty = _update_sample_store(
+            samples,
+            sample_key,
+            observed_at=observed_at,
+            used_pct=used_pct,
+            reset_bucket=reset_bucket,
+        )
+        delta_anchor = _pick_delta_anchor(
+            cycle_pts,
+            observed_at=observed_at,
+            used_pct=used_pct,
+            earliest_usage_ts=earliest_usage_ts,
+        )
+
+    method = "insufficient"
+    confidence = "none"
+    sample_tokens = int(window_usage["tokens"])
+    sample_priced_tokens = int(window_usage.get("priced_tokens") or 0)
+    sample_unpriced_tokens = int(window_usage.get("unpriced_tokens") or 0)
+    sample_cost_usd = float(window_usage["cost_usd"])
+    sample_turns = int(window_usage["turns"])
+    sample_cost_known = sample_cost_usd > 0 or int(window_usage["cost_known_turns"]) > 0
+    sample_by_model = list(window_usage.get("by_model") or [])
+    sample_pct = used_pct
+    note = ""
+
+    if delta_anchor is not None:
+        delta_usage = db.query_window_usage(
+            engine,
+            delta_anchor["ts"],
+            observed_at,
+            model_group=model_group,
+            strict_start=True,
+        )
+        delta_pct = round(used_pct - delta_anchor["pct"], 2)
+        delta_coverage = _sample_coverage(delta_usage, delta_anchor["ts"], observed_at)
+        if delta_usage["tokens"] > 0 and delta_pct >= MIN_DELTA_PCT and delta_coverage >= MIN_SAMPLE_COVERAGE:
+            method = "delta"
+            confidence = "high" if delta_pct >= 5.0 else "medium"
+            sample_tokens = int(delta_usage["tokens"])
+            sample_priced_tokens = int(delta_usage.get("priced_tokens") or 0)
+            sample_unpriced_tokens = int(delta_usage.get("unpriced_tokens") or 0)
+            sample_cost_usd = float(delta_usage["cost_usd"])
+            sample_turns = int(delta_usage["turns"])
+            sample_cost_known = sample_cost_usd > 0 or int(delta_usage["cost_known_turns"]) > 0
+            sample_by_model = list(delta_usage.get("by_model") or [])
+            sample_pct = delta_pct
+            note = f"增量校准：本周期内额度 +{delta_pct:g}% 对应本机 {sample_turns} 轮消耗"
+
+    if method == "insufficient" and used_pct > 0 and window_usage["tokens"] > 0 and coverage >= MIN_SAMPLE_COVERAGE:
+        method = "window"
+        confidence = "medium" if (window_aligned and used_pct >= 5.0) else "low"
+        sample_tokens = int(window_usage["tokens"])
+        sample_priced_tokens = int(window_usage.get("priced_tokens") or 0)
+        sample_unpriced_tokens = int(window_usage.get("unpriced_tokens") or 0)
+        sample_cost_usd = float(window_usage["cost_usd"])
+        sample_turns = int(window_usage["turns"])
+        sample_cost_known = sample_cost_usd > 0 or int(window_usage["cost_known_turns"]) > 0
+        sample_by_model = list(window_usage.get("by_model") or [])
+        sample_pct = used_pct
+        win_txt = "当前对齐窗口" if window_aligned else f"近 {_window_span_text(kind)}"
+        note = f"按{win_txt}本机 {sample_turns} 轮累计消耗推算（各模型按对应单价分别计费）"
+    elif method == "insufficient":
+        if used_pct <= 0:
+            note = "当前窗口尚未消耗额度，产生消耗后将自动预测"
+        elif window_usage["tokens"] <= 0:
+            note = "当前窗口已有额度消耗，但本机暂无对应 Token 记录（可能来自其他客户端）"
+        else:
+            note = (
+                f"本机记录仅覆盖该窗口 {coverage * 100:.0f}%，样本不足，暂不推算上限"
+                f"（需覆盖 {_window_span_text(kind)} 窗口的 {MIN_SAMPLE_COVERAGE * 100:.0f}% 以上）"
+            )
+
+    est_limit_tokens: int | None = None
+    est_remaining_tokens: int | None = None
+    est_limit_cost_usd: float | None = None
+    est_remaining_cost_usd: float | None = None
+    if method in ("delta", "window") and sample_pct > 0 and sample_tokens > 0:
+        scale = 100.0 / sample_pct
+        est_limit_tokens = int(round(sample_tokens * scale))
+        est_remaining_tokens = int(round(est_limit_tokens * remaining_pct / 100.0))
+        if sample_cost_known and sample_cost_usd > 0:
+            est_limit_cost_usd = round(sample_cost_usd * scale, 2)
+            est_remaining_cost_usd = round(est_limit_cost_usd * remaining_pct / 100.0, 2)
+
+    # 按模型输出本周期计费明细，并在总美元上限确定时折算单模型等效 Token 容量。
+    model_breakdown: list[dict[str, Any]] = []
+    priced_rate_sigs: set[tuple[float, float, float]] = set()
+    for mb in window_usage.get("by_model") or []:
+        m_tokens = int(mb.get("tokens") or 0)
+        m_cost = round(float(mb.get("cost_usd") or 0.0), 4)
+        m_known = bool(mb.get("cost_known"))
+        pr = mb.get("pricing") or {}
+        if m_known:
+            priced_rate_sigs.add((float(pr.get("in_per_1m") or 0), float(pr.get("cache_per_1m") or 0), float(pr.get("out_per_1m") or 0)))
+        eff_per_1m = round(m_cost / (m_tokens / 1_000_000.0), 4) if (m_known and m_cost > 0 and m_tokens > 0) else None
+        m_est_limit_tok = (
+            int(round(est_limit_cost_usd / (m_cost / m_tokens)))
+            if (est_limit_cost_usd is not None and est_limit_cost_usd > 0 and m_known and m_cost > 0 and m_tokens > 0)
+            else None
+        )
+        m_est_rem_tok = (
+            int(round(est_remaining_cost_usd / (m_cost / m_tokens)))
+            if (est_remaining_cost_usd is not None and est_remaining_cost_usd >= 0 and m_known and m_cost > 0 and m_tokens > 0)
+            else None
+        )
+        model_breakdown.append({
+            "model": str(mb.get("model") or ""),
+            "turns": int(mb.get("turns") or 0),
+            "input_tokens": int(mb.get("input_tokens") or 0),
+            "cached_tokens": int(mb.get("cached_tokens") or 0),
+            "output_tokens": int(mb.get("output_tokens") or 0),
+            "tokens": m_tokens,
+            "cost_usd": m_cost,
+            "cost_known": m_known,
+            "pricing": {
+                "pricing_known": bool(pr.get("pricing_known")),
+                "matched_model": str(pr.get("matched_model") or ""),
+                "in_per_1m": float(pr.get("in_per_1m") or 0.0),
+                "cache_per_1m": float(pr.get("cache_per_1m") or 0.0),
+                "out_per_1m": float(pr.get("out_per_1m") or 0.0),
+            },
+            "effective_usd_per_1m": eff_per_1m,
+            "est_limit_tokens": m_est_limit_tok,
+            "est_remaining_tokens": m_est_rem_tok,
+        })
+
+    mixed_models = len(priced_rate_sigs) > 1
+    if method in ("delta", "window"):
+        extras: list[str] = []
+        if mixed_models:
+            extras.append("含多模型混用，按各自单价加总美元并分模型折算等效 Token")
+        if sample_unpriced_tokens > 0:
+            extras.append("部分记录未识别模型或未登记单价，未计入美元推算")
+        if extras:
+            note = f"{note}；{'，'.join(extras)}"
+
+    title_kind = _window_title(kind)
+    display_label = f"{group_label} · {title_kind}" if group_label else title_kind
+    entry: dict[str, Any] = {
+        "engine": engine,
+        "engine_name": str(quota.get("name") or engine),
+        "account_id": acct_id,
+        "account": acct_label,
+        "window": kind,
+        "label": display_label,
+        "raw_label": raw_label,
+        "group": group_label,
+        "model_group": model_group,
+        "used_pct": used_pct,
+        "remaining_pct": remaining_pct,
+        "window_aligned": window_aligned,
+        "window_start": round(window_start, 1),
+        "observed_at": round(observed_at, 1),
+        "sample_coverage": round(coverage, 4),
+        "min_sample_coverage": MIN_SAMPLE_COVERAGE,
+        "reset_at": int(reset_ts) if reset_ts else 0,
+        "reset_at_iso": str(win.get("reset_at_iso") or ""),
+        "window_tokens": int(window_usage["tokens"]),
+        "window_priced_tokens": int(window_usage.get("priced_tokens") or 0),
+        "window_unpriced_tokens": int(window_usage.get("unpriced_tokens") or 0),
+        "window_input_tokens": int(window_usage["input_tokens"]),
+        "window_cached_tokens": int(window_usage["cached_tokens"]),
+        "window_output_tokens": int(window_usage["output_tokens"]),
+        "window_cost_usd": round(float(window_usage["cost_usd"]), 4),
+        "window_turns": int(window_usage["turns"]),
+        "sample_tokens": sample_tokens,
+        "sample_priced_tokens": sample_priced_tokens,
+        "sample_unpriced_tokens": sample_unpriced_tokens,
+        "sample_cost_usd": round(sample_cost_usd, 4),
+        "sample_turns": sample_turns,
+        "sample_pct": sample_pct,
+        "cost_known": bool(sample_cost_known and sample_cost_usd > 0),
+        "mixed_models": mixed_models,
+        "model_breakdown": model_breakdown,
+        "est_limit_tokens": est_limit_tokens,
+        "est_remaining_tokens": est_remaining_tokens,
+        "est_limit_cost_usd": est_limit_cost_usd,
+        "est_remaining_cost_usd": est_remaining_cost_usd,
+        "method": method,
+        "confidence": confidence,
+        "note": note,
+    }
+    return entry, dirty
+
+
+def attach_quota_forecasts(
+    db: Any,
+    quotas: list[dict[str, Any]],
+    *,
+    now_ts: float | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """为配额列表计算 5h / 周限额预测；返回浅拷贝后的 quotas 及扁平汇总列表。"""
+    if not isinstance(quotas, list):
+        return [], []
+    if db is None or not hasattr(db, "query_window_usage"):
+        return [dict(q) if isinstance(q, dict) else q for q in quotas], []
+
+    now = float(now_ts) if now_ts is not None else time.time()
+    saved = db.get_setting(SAMPLE_SETTING_KEY, {}) if hasattr(db, "get_setting") else {}
+    samples: dict[str, list[dict[str, Any]]] = dict(saved) if isinstance(saved, dict) else {}
+    store_dirty = False
+
+    enriched: list[dict[str, Any]] = []
+    summary_rows: list[dict[str, Any]] = []
+
+    for quota in quotas:
+        if not isinstance(quota, dict):
+            enriched.append(quota)
+            continue
+        q_copy = dict(quota)
+        engine = str(q_copy.get("engine") or "")
+        windows = q_copy.get("windows")
+        if (
+            not q_copy.get("logged_in")
+            or q_copy.get("display_mode") == "credits"
+            or not isinstance(windows, list)
+            or not windows
+        ):
+            q_copy["forecasts"] = []
+            enriched.append(q_copy)
+            continue
+
+        acct_id, acct_label = _active_account_info(db, engine, q_copy)
+        eng_rows: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for win in windows:
+            kind = classify_window(win)
+            if not kind or win.get("used_pct") is None:
+                continue
+            model_group, group_label = _model_group_for_window(engine, str(win.get("label") or ""))
+            dedupe = (group_label or model_group, kind)
+            if dedupe in seen_keys:
+                continue
+            seen_keys.add(dedupe)
+            entry, dirty = _build_window_forecast(
+                db,
+                q_copy,
+                win,
+                kind=kind,
+                acct_id=acct_id,
+                acct_label=acct_label,
+                now_ts=now,
+                samples=samples,
+            )
+            store_dirty = store_dirty or dirty
+            eng_rows.append(entry)
+
+        # 按模型组汇总排序：先 5h 再 weekly 再 monthly，活跃组优先。
+        eng_rows.sort(
+            key=lambda r: (
+                0 if r["est_limit_tokens"] is not None else 1,
+                r["group"],
+                WINDOW_ORDER.get(r["window"], 9),
+            )
+        )
+        q_copy["forecasts"] = eng_rows
+        enriched.append(q_copy)
+
+        has_active = any(r["used_pct"] > 0 or r["window_tokens"] > 0 for r in eng_rows)
+        for row in eng_rows:
+            if has_active and row["used_pct"] <= 0 and row["window_tokens"] <= 0:
+                continue
+            summary_rows.append(row)
+
+    if store_dirty and hasattr(db, "set_setting") and not getattr(db, "read_only", False):
+        try:
+            db.set_setting(SAMPLE_SETTING_KEY, samples)
+        except Exception:
+            pass
+
+    return enriched, summary_rows

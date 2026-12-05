@@ -1,0 +1,25 @@
+[Unit]
+Description=TailAI Hub (%i)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tail-ai-hub
+Group=tail-ai-hub
+WorkingDirectory=/opt/tail-ai-hub
+Environment="HOME=/opt/tail-ai-hub/home"
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+Environment="HUB_HTTP_HOST=127.0.0.1"
+EnvironmentFile=-/etc/tail-ai-hub/hub.env
+EnvironmentFile=/opt/tail-ai-hub/deploy/env/%i.env
+ExecStart=/opt/tail-ai-hub/.venv/bin/python /opt/tail-ai-hub/app.py
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=3600
+MemoryMax=2G
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
