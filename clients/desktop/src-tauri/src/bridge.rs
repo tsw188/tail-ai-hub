@@ -345,4 +345,104 @@ mod tests {
         assert!(validate_external("http://100.63.255.254/download.exe").is_err());
         assert!(validate_external("http://100.128.0.1/download.exe").is_err());
     }
+
+    #[test]
+    fn native_permissions_cover_all_registered_commands() {
+        let value: serde_json::Value = serde_json::from_str(include_str!(
+            "../permissions/tailai-commands.json"
+        ))
+        .expect("原生命令权限文件必须是有效 JSON");
+        let permissions = value["permission"]
+            .as_array()
+            .expect("权限文件必须包含 permission 数组");
+        let mut workbench = Vec::new();
+        let mut local = Vec::new();
+        for permission in permissions {
+            let identifier = permission["identifier"].as_str().expect("权限必须有标识符");
+            let commands = permission["commands"]["allow"]
+                .as_array()
+                .expect("权限必须声明 commands.allow");
+            let names: Vec<String> = commands
+                .iter()
+                .map(|command| command.as_str().expect("命令名必须是字符串").to_string())
+                .collect();
+            match identifier {
+                "allow-tailai-workbench-bridge" => workbench = names,
+                "allow-tailai-local-connect" => local = names,
+                _ => panic!("出现未约定的权限：{}", identifier),
+            }
+        }
+        assert_eq!(
+            workbench,
+            vec![
+                "tailai_set_theme",
+                "tailai_notify",
+                "tailai_open_server_picker",
+                "tailai_open_external",
+                "tailai_check_shell_update",
+                "tailai_install_shell_update",
+                "tailai_pc_bridge_status",
+                "tailai_pc_bridge_start",
+                "tailai_pc_bridge_stop",
+            ]
+        );
+        assert_eq!(
+            local,
+            vec!["tailai_get_state", "tailai_save_servers", "tailai_connect_server"]
+        );
+        let mut all_commands = workbench;
+        all_commands.extend(local);
+        all_commands.sort();
+        let mut expected = vec![
+            "tailai_set_theme",
+            "tailai_notify",
+            "tailai_open_server_picker",
+            "tailai_open_external",
+            "tailai_check_shell_update",
+            "tailai_install_shell_update",
+            "tailai_pc_bridge_status",
+            "tailai_pc_bridge_start",
+            "tailai_pc_bridge_stop",
+            "tailai_get_state",
+            "tailai_save_servers",
+            "tailai_connect_server",
+        ];
+        expected.sort();
+        assert_eq!(all_commands, expected, "权限必须完整覆盖 12 个注册命令");
+    }
+
+    #[test]
+    fn default_capability_does_not_grant_local_connect_commands() {
+        let value: serde_json::Value = serde_json::from_str(include_str!(
+            "../capabilities/default.json"
+        ))
+        .expect("默认能力文件必须是有效 JSON");
+        let permissions = value["permissions"]
+            .as_array()
+            .expect("默认能力必须包含 permissions 数组");
+        let names: Vec<&str> = permissions
+            .iter()
+            .map(|permission| permission.as_str().expect("权限名必须是字符串"))
+            .collect();
+        assert!(names.contains(&"allow-tailai-workbench-bridge"));
+        assert!(!names.contains(&"allow-tailai-local-connect"));
+    }
+
+    #[test]
+    fn local_connect_capability_is_local_only_and_registered() {
+        let local: serde_json::Value = serde_json::from_str(include_str!(
+            "../capabilities/local-connect.json"
+        ))
+        .expect("本地连接能力文件必须是有效 JSON");
+        assert_eq!(local["local"].as_bool(), Some(true));
+        assert!(local.get("remote").is_none(), "本地连接页不能配置远程来源");
+
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json"))
+                .expect("Tauri 配置必须是有效 JSON");
+        assert_eq!(
+            config["app"]["security"]["capabilities"],
+            serde_json::json!(["default", "local-connect"])
+        );
+    }
 }

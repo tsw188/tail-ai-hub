@@ -21,7 +21,7 @@ clients/
 │       ├── capabilities/         远端域名与插件最小权限
 │       ├── hub-engine/           PyInstaller 独立后端产物（.gitkeep 占位）
 │       ├── icons/                Windows/macOS/Linux 图标
-│       ├── Cargo.toml            桌面应用壳版本（1.0.3）
+│       ├── Cargo.toml            桌面应用壳版本（1.0.6）
 │       └── tauri.conf.json       NSIS、DMG、AppImage、deb 与更新配置
 ├── mobile-android/               Android WebView 原生壳（Kotlin，Gradle 8.9，versionName/versionCode）
 ├── mobile-ios/                   iOS WKWebView 原生壳（Swift，XcodeGen project.yml）
@@ -59,6 +59,13 @@ Android / iOS / HarmonyOS 的 capabilities.pcBridge 恒为 false；三个 pcBrid
 桌面初始化脚本自动注入 __TAILAI_SHELL_PLATFORM 与 __TAILAI_SHELL_ARCH；updater.rs 按 SemVer（语义化版本）比较版本，并在下载、安装阶段推送 downloading / installing 进度。托盘「检查更新」会唤醒主窗口，发现新版本时发送系统通知。
 
 伴随代理只提供 heartbeat 和 list_workspaces RPC，不提供 shell、任意文件读取或任意命令执行。令牌通过 x-tailai-pc-token 请求头发送，桌面壳通过子进程环境变量传递，不写入配置、日志或仓库。
+
+v1.0.6 核心能力
+---------------
+
+- 修复 Tauri v2.13+ 桌面端在远程工作台调用 tailai_* 命令时的 ACL 拦截：工作台只获得九个桥接命令权限，本地连接页单独获得读取、保存服务器档案与切换工作台三项权限。
+- 修正 Tailscale 100.64.0.0/10 的 URLPattern，避免把 100.63/10 或 100.128/10 误判为内网地址。
+- 原生桥接把字符串或对象异常统一转换为 Error，并保留错误码；桌面壳版本同步升级为 1.0.6。
 
 v1.0.3 核心能力
 ---------------

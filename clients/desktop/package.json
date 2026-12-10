@@ -1,6 +1,6 @@
 {
   "name": "tailai-desktop",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "private": true,
   "description": "TailAI 多端客户端桌面壳",
   "scripts": {

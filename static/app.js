@@ -17841,6 +17841,12 @@
       if (typeof showToast === 'function') showToast(message, duration);
     } catch (_) {}
   }
+  function clientErrorMessage(error, fallback) {
+    if (typeof error === 'string' && error.trim()) return error.trim();
+    if (error && typeof error.message === 'string' && error.message.trim()) return error.message.trim();
+    if (error && typeof error.error === 'string' && error.error.trim()) return error.error.trim();
+    return fallback;
+  }
   async function clientFetch(url, options) {
     if (typeof apiFetch !== 'function') throw new Error('当前环境没有接口请求能力');
     return apiFetch(url, options || {});
@@ -18331,7 +18337,7 @@
         }
         return true;
       } catch (error) {
-        store.clientShellUpdateError = String(error && error.message ? error.message : '暂时无法检查更新');
+        store.clientShellUpdateError = String(clientErrorMessage(error, '暂时无法检查更新'));
         return false;
       } finally {
         store.clientShellChecking = false;
@@ -18377,7 +18383,7 @@
       } catch (error) {
         store.clientShellChecking = false;
         if (error && error.code === 'unsupported') return requestShellUpdate(quiet === true);
-        store.clientShellUpdateError = String(error && error.message ? error.message : '暂时无法检查更新');
+        store.clientShellUpdateError = String(clientErrorMessage(error, '暂时无法检查更新'));
         if (quiet !== true) clientToast(`检查壳更新失败：${store.clientShellUpdateError}`);
         refreshClientAppsBody();
         refreshClientUpdateIndicators();
@@ -18408,7 +18414,7 @@
       }
     } catch (error) {
       store.clientShellAwaitingLegacyReady = false;
-      markClientInstallFailed(error && error.message ? error.message : '准备更新失败');
+      markClientInstallFailed(clientErrorMessage(error, '准备更新失败'));
     } finally {
       store.clientShellLegacyPreparing = false;
     }
@@ -18466,7 +18472,7 @@
       }
       markClientInstallFailed('当前客户端没有可用的安装入口');
     } catch (error) {
-      markClientInstallFailed(error && error.message ? error.message : '请稍后重试');
+      markClientInstallFailed(clientErrorMessage(error, '请稍后重试'));
     }
   }
   async function openClientUrl(value) {
@@ -18482,7 +18488,7 @@
         clientToast('当前环境无法打开下载地址，请复制直链');
       }
     } catch (error) {
-      clientToast(`打开地址失败：${error && error.message ? error.message : '请复制直链'}`);
+      clientToast(`打开地址失败：${clientErrorMessage(error, '请复制直链')}`);
     }
   }
   async function copyClientUrl(value) {
@@ -18514,7 +18520,7 @@
       refreshClientAppsBody();
       return item;
     } catch (error) {
-      clientStore().clientShellPcBridgeError = String(error && error.message ? error.message : '状态不可用');
+      clientStore().clientShellPcBridgeError = String(clientErrorMessage(error, '状态不可用'));
       refreshClientAppsBody();
       return null;
     }
@@ -18546,7 +18552,7 @@
         handleNativeBridgeStatus(result || { running: true });
       }
     } catch (error) {
-      const message = String(error && error.message ? error.message : '操作失败');
+      const message = String(clientErrorMessage(error, '操作失败'));
       store.clientShellPcBridgeError = message;
       clientToast(`本机桥接操作失败：${message}`);
     } finally {
@@ -18952,7 +18958,7 @@
       if (!opts.skipReload) await loadClientAppsData(true);
       return true;
     } catch (error) {
-      clientToast(`保存配置失败：${error && error.message ? error.message : '请检查配置'}`);
+      clientToast(`保存配置失败：${clientErrorMessage(error, '请检查配置')}`);
       return false;
     } finally {
       setClientButtonBusy(button, false);
@@ -18976,7 +18982,7 @@
       clientToast(`同步完成，更新 ${Number(result && result.synced_assets) || 0} 个安装包`);
       await loadClientAppsData(true);
     } catch (error) {
-      clientToast(`同步 GitHub 失败：${error && error.message ? error.message : '请稍后重试'}`);
+      clientToast(`同步 GitHub 失败：${clientErrorMessage(error, '请稍后重试')}`);
     } finally {
       setClientButtonBusy(button, false);
     }
@@ -19090,7 +19096,7 @@
           await window.TailAINative.openServerPicker();
         } else clientToast('当前客户端不支持切换服务器');
       } catch (error) {
-        clientToast(`切换服务器失败：${error && error.message ? error.message : '请稍后重试'}`);
+        clientToast(`切换服务器失败：${clientErrorMessage(error, '请稍后重试')}`);
       }
       return;
     }

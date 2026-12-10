@@ -2,6 +2,12 @@
 
 All notable changes to **TailAI Hub** and its bundled multi-platform desktop/mobile clients are documented here.
 
+## v1.0.6 (2026-12-10)
+
+- **Desktop ACL fix**: Split native commands into remote workbench and local connection permissions, corrected Tailscale `100.64.0.0/10` URL patterns, and restored `tailai_*` IPC on Tauri v2.13+ remote workbenches.
+- **Native bridge errors**: Normalized string and object rejections into `Error` instances while preserving error codes and improved client-side native error messages.
+- **Release readiness**: Bumped the desktop shell to `1.0.6` and added ACL, capability, URL pattern, and bridge error regression tests.
+
 ## v1.0.5 (2026-12-10)
 
 - **Two-layer subagent timeout**: Replaced wall-clock single-segment timeout and auto-continuation with a clearer two-layer model: an active per-step timeout (default 3 min, reset on any output or tool transition and covering stalled running tools) plus a hard cap per task (default 15 min, up to 30 min), with distinct failure labels (`单步超时` / `无输出卡死` / `整单上限超时`).
